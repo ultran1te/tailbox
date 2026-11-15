@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,12 +12,12 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"text/tabwriter"
 	"time"
 
 	"github.com/ultran1te/tailbox/internal/fly"
 	"github.com/ultran1te/tailbox/internal/orchestrator"
 	"github.com/ultran1te/tailbox/internal/tailscale"
+	"github.com/ultran1te/tailbox/internal/ui"
 )
 
 const (
@@ -28,7 +29,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	code := run(ctx, os.Args[1:], os.Getenv, os.Stdout, os.Stderr)
+	getenv := withDotEnvFallback(os.Getenv, ".env")
+	code := run(ctx, os.Args[1:], getenv, os.Stdin, os.Stdout, os.Stderr, nil)
 	os.Exit(code)
 }
 
@@ -36,24 +38,40 @@ func run(
 	ctx context.Context,
 	args []string,
 	getenv func(string) string,
+	stdin io.Reader,
 	stdout io.Writer,
 	stderr io.Writer,
+	sshBuilder sshCommandBuilder,
 ) int {
 	if len(args) == 0 {
-		printRootUsage(stderr)
+		printRootUsage(stderr, getenv)
 		return 2
 	}
 
+	errTheme := ui.Detect(stderr, getenv)
+
 	switch args[0] {
+	case "__complete":
+		return runHiddenComplete(ctx, args[1:], getenv, stdout)
 	case "-h", "--help", "help":
-		printRootUsage(stdout)
+		printRootUsage(stdout, getenv)
+		return 0
+	case "completion":
+		if err := runCompletion(args[1:], getenv, stdout, stderr); err != nil {
+			fmt.Fprintf(stderr, "  %s %s\n", errTheme.CrossGlyph(), errTheme.Coral("tailbox completion: "+err.Error()))
+			return 1
+		}
 		return 0
 	case "up":
-		if err := runUp(ctx, args[1:], getenv, stdout, stderr); err != nil {
+		if err := runUp(ctx, args[1:], getenv, stdin, stdout, stderr, sshBuilder); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return 0
 			}
-			fmt.Fprintf(stderr, "tailbox up: %v\n", err)
+			var codeErr exitCodeError
+			if errors.As(err, &codeErr) {
+				return codeErr.code
+			}
+			fmt.Fprintf(stderr, "  %s %s\n", errTheme.CrossGlyph(), errTheme.Coral("tailbox up: "+err.Error()))
 			return 1
 		}
 		return 0
@@ -62,7 +80,7 @@ func run(
 			if errors.Is(err, flag.ErrHelp) {
 				return 0
 			}
-			fmt.Fprintf(stderr, "tailbox ls: %v\n", err)
+			fmt.Fprintf(stderr, "  %s %s\n", errTheme.CrossGlyph(), errTheme.Coral("tailbox ls: "+err.Error()))
 			return 1
 		}
 		return 0
@@ -71,35 +89,73 @@ func run(
 			if errors.Is(err, flag.ErrHelp) {
 				return 0
 			}
-			fmt.Fprintf(stderr, "tailbox down: %v\n", err)
+			fmt.Fprintf(stderr, "  %s %s\n", errTheme.CrossGlyph(), errTheme.Coral("tailbox down: "+err.Error()))
+			return 1
+		}
+		return 0
+	case "ssh":
+		if err := runSSH(ctx, args[1:], getenv, stdin, stdout, stderr, sshBuilder, nil); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			var codeErr exitCodeError
+			if errors.As(err, &codeErr) {
+				return codeErr.code
+			}
+			fmt.Fprintf(stderr, "  %s %s\n", errTheme.CrossGlyph(), errTheme.Coral("tailbox ssh: "+err.Error()))
+			return 1
+		}
+		return 0
+	case "exec":
+		if err := runExec(ctx, args[1:], getenv, stdin, stdout, stderr, sshBuilder); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			var codeErr exitCodeError
+			if errors.As(err, &codeErr) {
+				return codeErr.code
+			}
+			fmt.Fprintf(stderr, "  %s %s\n", errTheme.CrossGlyph(), errTheme.Coral("tailbox exec: "+err.Error()))
 			return 1
 		}
 		return 0
 	default:
-		fmt.Fprintf(stderr, "tailbox: unknown subcommand %q\n\n", args[0])
-		printRootUsage(stderr)
+		fmt.Fprintf(stderr, "  %s %s\n\n", errTheme.CrossGlyph(), errTheme.Coral(fmt.Sprintf("unknown subcommand %q", args[0])))
+		printRootUsage(stderr, getenv)
 		return 2
 	}
 }
 
-func printRootUsage(w io.Writer) {
-	fmt.Fprintln(w, `tailbox — zero-public-port ephemeral Linux sandboxes on Fly.io + Tailscale SSH
-
-Usage:
-  tailbox up [name] [-region iad] [-cpus 1] [-memory 256] [-ttl 30m] [-image <ref>] [-timeout 60s] [-json]
-  tailbox ls [-json]
-  tailbox down <name> [-json]
-
-Required Environment Variables:
-  TS_OAUTH_CLIENT_ID      Tailscale OAuth client ID
-  TS_OAUTH_CLIENT_SECRET  Tailscale OAuth client secret
-  FLY_API_TOKEN           Fly.io Machines API token
-  FLY_APP_NAME            Target Fly.io application name
-
-Optional Environment Variables:
-  TS_TAILNET              Tailscale tailnet name (default: "-")
-  TS_TAG                  Tailscale ACL tag for sandboxes (default: "tag:sandbox")
-  TAILBOX_IMAGE           Default sandbox image (default: "ghcr.io/ultran1te/tailbox-sandbox:latest")`)
+func printRootUsage(w io.Writer, getenv func(string) string) {
+	t := ui.Detect(w, getenv)
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, t.RenderBanner())
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  "+t.Indigo("COMMANDS"))
+	fmt.Fprintf(w, "    %s    %s\n", t.BoldCyan("up        "), "Provision a disposable sandbox and wait for Tailscale SSH")
+	fmt.Fprintf(w, "    %s    %s\n", t.BoldCyan("ls        "), "List active, pending, and orphaned sandboxes")
+	fmt.Fprintf(w, "    %s    %s\n", t.BoldCyan("ssh       "), "Connect interactively via Tailscale SSH (arrow-key menu or name)")
+	fmt.Fprintf(w, "    %s    %s\n", t.BoldCyan("exec      "), "Execute a command inside a sandbox (or ephemeral -rm)")
+	fmt.Fprintf(w, "    %s    %s\n", t.BoldCyan("down      "), "Destroy one, several, or all managed sandboxes")
+	fmt.Fprintf(w, "    %s    %s\n", t.BoldCyan("completion"), "Generate shell tab-completion (bash, zsh, fish)")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  "+t.Indigo("USAGE"))
+	fmt.Fprintln(w, "    "+t.Bright("tailbox up")+" "+t.Muted("[name] [-ssh] [-region iad] [-cpus 1] [-memory 256] [-ttl 30m] [-json]"))
+	fmt.Fprintln(w, "    "+t.Bright("tailbox ls")+" "+t.Muted("[-json]"))
+	fmt.Fprintln(w, "    "+t.Bright("tailbox ssh")+" "+t.Muted("[-u root] [name]"))
+	fmt.Fprintln(w, "    "+t.Bright("tailbox exec")+" "+t.Muted("[-u root] [-t] [-rm] [-json] [name] -- <cmd> [args...]"))
+	fmt.Fprintln(w, "    "+t.Bright("tailbox down")+" "+t.Muted("[name...] [-all] [-json]"))
+	fmt.Fprintln(w, "    "+t.Bright("tailbox completion")+" "+t.Muted("<bash|zsh|fish>"))
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "  "+t.Indigo("ENVIRONMENT"))
+	fmt.Fprintf(w, "    %s   %s\n", t.Teal("TS_OAUTH_CLIENT_ID    "), t.Muted("Tailscale OAuth client ID (required)"))
+	fmt.Fprintf(w, "    %s   %s\n", t.Teal("TS_OAUTH_CLIENT_SECRET"), t.Muted("Tailscale OAuth client secret (required)"))
+	fmt.Fprintf(w, "    %s   %s\n", t.Teal("FLY_API_TOKEN         "), t.Muted("Fly.io Machines API token (required)"))
+	fmt.Fprintf(w, "    %s   %s\n", t.Teal("FLY_APP_NAME          "), t.Muted("Target Fly.io app name (required)"))
+	fmt.Fprintf(w, "    %s   %s\n", t.Teal("TS_TAILNET            "), t.Muted("Tailnet organization (default: \"-\")"))
+	fmt.Fprintf(w, "    %s   %s\n", t.Teal("TS_TAG                "), t.Muted("Sandbox ACL tag (default: \"tag:sandbox\")"))
+	fmt.Fprintf(w, "    %s   %s\n", t.Teal("TAILBOX_IMAGE         "), t.Muted("Sandbox image (default: \""+defaultSandboxImage+"\")"))
+	fmt.Fprintln(w, "")
 }
 
 type envConfig struct {
@@ -139,8 +195,9 @@ func loadEnvConfig(getenv func(string) string) (envConfig, error) {
 }
 
 func buildOrchestrator(getenv func(string) string, cfg envConfig) (*orchestrator.Orchestrator, error) {
-	var tsOpts []tailscale.Option
-	tsOpts = append(tsOpts, tailscale.WithTailnet(cfg.tsTailnet))
+	tsOpts := []tailscale.Option{
+		tailscale.WithTailnet(cfg.tsTailnet),
+	}
 	if tsURL := strings.TrimSpace(getenv("TS_API_URL")); tsURL != "" {
 		tsOpts = append(tsOpts, tailscale.WithBaseURL(tsURL))
 	}
@@ -167,21 +224,31 @@ func buildOrchestrator(getenv func(string) string, cfg envConfig) (*orchestrator
 	)
 }
 
-func runUp(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) error {
+func runUp(
+	ctx context.Context,
+	args []string,
+	getenv func(string) string,
+	stdin io.Reader,
+	stdout io.Writer,
+	stderr io.Writer,
+	buildSSH sshCommandBuilder,
+) error {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	defaultImg := firstNonEmpty(getenv("TAILBOX_IMAGE"), defaultSandboxImage)
 
 	var (
-		flagName string
-		region   string
-		cpus     int
-		memoryMB int
-		ttl      time.Duration
-		image    string
-		timeout  time.Duration
-		asJSON   bool
+		flagName   string
+		region     string
+		cpus       int
+		memoryMB   int
+		ttl        time.Duration
+		image      string
+		timeout    time.Duration
+		connectSSH bool
+		user       string
+		asJSON     bool
 	)
 	fs.StringVar(&flagName, "name", "", "Sandbox name (optional; may also be passed positionally)")
 	fs.StringVar(&region, "region", fly.DefaultRegion, "Fly.io region code")
@@ -190,14 +257,27 @@ func runUp(ctx context.Context, args []string, getenv func(string) string, stdou
 	fs.DurationVar(&ttl, "ttl", orchestrator.DefaultTTL, "Sandbox self-destruct TTL")
 	fs.StringVar(&image, "image", defaultImg, "Sandbox container image reference (env: TAILBOX_IMAGE)")
 	fs.DurationVar(&timeout, "timeout", defaultUpTimeout, "Maximum wait for Tailscale readiness")
+	fs.BoolVar(&connectSSH, "ssh", false, "Immediately open an interactive Tailscale SSH session when ready")
+	fs.StringVar(&user, "user", "root", "Remote SSH user when using -ssh")
+	fs.StringVar(&user, "u", "root", "Remote SSH user shorthand when using -ssh")
 	fs.BoolVar(&asJSON, "json", false, "Emit JSON output")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: tailbox up [name] [-region iad] [-cpus 1] [-memory 256] [-ttl 30m] [-image <ref>] [-timeout 60s] [-json]")
+		t := ui.Detect(stderr, getenv)
+		fmt.Fprintln(stderr, t.RenderHeader("up", "provision a zero-port Firecracker sandbox"))
+		fmt.Fprintln(stderr, "\nUsage: tailbox up [name] [-ssh] [-u root] [-region iad] [-cpus 1] [-memory 256] [-ttl 30m] [-image <ref>] [-timeout 60s] [-json]")
 		fs.PrintDefaults()
 	}
 
 	if err := fs.Parse(reorderFlagsFirst(fs, args)); err != nil {
 		return err
+	}
+
+	if connectSSH && asJSON {
+		return errors.New("cannot combine -ssh interactive session with -json output")
+	}
+	user = strings.TrimSpace(user)
+	if !posixUserRe.MatchString(user) {
+		return fmt.Errorf("invalid ssh user %q: must match ^[a-z_][a-z0-9_-]{0,31}$", user)
 	}
 
 	pos := fs.Args()
@@ -224,10 +304,20 @@ func runUp(ctx context.Context, args []string, getenv func(string) string, stdou
 		return err
 	}
 
-	var statusFn func(string)
+	errTheme := ui.Detect(stderr, getenv)
+	outTheme := ui.Detect(stdout, getenv)
+
+	var tracker *ui.StepTracker
+	var stepFn func(orchestrator.UpStepEvent)
 	if !asJSON {
-		statusFn = func(msg string) {
-			fmt.Fprintf(stderr, "==> %s\n", msg)
+		fmt.Fprintln(stderr, errTheme.RenderHeader("up", fmt.Sprintf("region=%s · ttl=%s", region, ttl)))
+		tracker = ui.NewStepTracker(stderr, errTheme)
+		stepFn = func(ev orchestrator.UpStepEvent) {
+			if ev.Done {
+				tracker.CompleteStep(ev.Step, ev.Total, ev.Message)
+			} else {
+				tracker.StartStep(ev.Step, ev.Total, ev.Message)
+			}
 		}
 	}
 
@@ -240,8 +330,11 @@ func runUp(ctx context.Context, args []string, getenv func(string) string, stdou
 		CPUs:        cpus,
 		MemoryMB:    memoryMB,
 		WaitTimeout: timeout,
-		OnStatus:    statusFn,
+		OnStep:      stepFn,
 	})
+	if tracker != nil {
+		tracker.Close()
+	}
 	if err != nil {
 		return err
 	}
@@ -250,14 +343,33 @@ func runUp(ctx context.Context, args []string, getenv func(string) string, stdou
 		return writeJSON(stdout, sb)
 	}
 
-	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintf(tw, "Name:\t%s\n", sb.Name)
-	fmt.Fprintf(tw, "Region:\t%s\n", sb.Region)
-	fmt.Fprintf(tw, "MachineID:\t%s\n", sb.MachineID)
-	fmt.Fprintf(tw, "TailscaleIP:\t%s\n", sb.TailscaleIP)
-	fmt.Fprintf(tw, "DNSName:\t%s\n", dashIfEmpty(sb.DNSName))
-	fmt.Fprintf(tw, "SSH:\t%s\n", sb.SSHCommand)
-	return tw.Flush()
+	if IsSameStreamOrBothTTY(stdout, stderr) {
+		fmt.Fprintln(stderr, "")
+	}
+	sshCmd := sb.SSHCommand
+	if user != "root" {
+		sshCmd = fmt.Sprintf("ssh %s@%s", user, sb.Name)
+	}
+	sshLink := fmt.Sprintf("ssh://%s@%s", user, firstNonEmpty(sb.TailscaleIP, sb.Name))
+
+	card := outTheme.RenderCard("Sandbox Ready", []ui.CardField{
+		{Label: "Name", Value: sb.Name, Highlight: "name"},
+		{Label: "Status", Value: sb.State, Highlight: "status"},
+		{Label: "Region", Value: sb.Region},
+		{Label: "Machine ID", Value: sb.MachineID},
+		{Label: "Tailscale IP", Value: sb.TailscaleIP, Highlight: "ip"},
+		{Label: "DNS Name", Value: dashIfEmpty(sb.DNSName)},
+		{Label: "SSH", Value: sshCmd, Highlight: "cmd", LinkURL: sshLink},
+		{Label: "Quick SSH", Value: fmt.Sprintf("tailbox ssh %s", sb.Name), Highlight: "cmd"},
+		{Label: "Exec", Value: fmt.Sprintf("tailbox exec %s -- <cmd>", sb.Name), Highlight: "cmd"},
+	})
+	fmt.Fprintln(stdout, card)
+
+	if connectSSH {
+		fmt.Fprintln(stderr, "")
+		return connectInteractiveSSH(ctx, user, sb, errTheme, stdin, stdout, stderr, buildSSH)
+	}
+	return nil
 }
 
 func runLS(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) error {
@@ -267,7 +379,9 @@ func runLS(ctx context.Context, args []string, getenv func(string) string, stdou
 	var asJSON bool
 	fs.BoolVar(&asJSON, "json", false, "Emit JSON array output")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: tailbox ls [-json]")
+		t := ui.Detect(stderr, getenv)
+		fmt.Fprintln(stderr, t.RenderHeader("ls", "list active and orphaned sandboxes"))
+		fmt.Fprintln(stderr, "\nUsage: tailbox ls [-json]")
 		fs.PrintDefaults()
 	}
 
@@ -296,31 +410,43 @@ func runLS(ctx context.Context, args []string, getenv func(string) string, stdou
 		return writeJSON(stdout, sandboxes)
 	}
 
-	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tSTATE\tREGION\tTAILSCALE IP\tDNS NAME\tMACHINE ID")
-	for _, sb := range sandboxes {
-		fmt.Fprintf(
-			tw,
-			"%s\t%s\t%s\t%s\t%s\t%s\n",
-			dashIfEmpty(sb.Name),
-			dashIfEmpty(sb.State),
-			dashIfEmpty(sb.Region),
-			dashIfEmpty(sb.TailscaleIP),
-			dashIfEmpty(sb.DNSName),
-			dashIfEmpty(sb.MachineID),
-		)
+	outTheme := ui.Detect(stdout, getenv)
+	fmt.Fprintln(stdout, outTheme.RenderHeader("ls", cfg.flyAppName))
+	fmt.Fprintln(stdout, "")
+
+	rows := make([]ui.TableRow, len(sandboxes))
+	for i, sb := range sandboxes {
+		rows[i] = ui.TableRow{
+			Name:        sb.Name,
+			State:       sb.State,
+			Region:      sb.Region,
+			TailscaleIP: sb.TailscaleIP,
+			DNSName:     sb.DNSName,
+			MachineID:   sb.MachineID,
+		}
 	}
-	return tw.Flush()
+	fmt.Fprintln(stdout, outTheme.RenderSandboxTable(rows))
+	return nil
 }
 
 func runDown(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("down", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	var asJSON bool
+	var (
+		allFlag bool
+		asJSON  bool
+	)
+	fs.BoolVar(&allFlag, "all", false, "Destroy all managed sandboxes (also triggered when no names are given)")
+	fs.BoolVar(&allFlag, "a", false, "Destroy all managed sandboxes (shorthand)")
 	fs.BoolVar(&asJSON, "json", false, "Emit JSON output")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: tailbox down <name> [-json]")
+		t := ui.Detect(stderr, getenv)
+		fmt.Fprintln(stderr, t.RenderHeader("down", "destroy one, multiple, or all sandboxes"))
+		fmt.Fprintln(stderr, "\nUsage:")
+		fmt.Fprintln(stderr, "  tailbox down <name> [name2 ...] [-json]   Destroy specific sandbox(es)")
+		fmt.Fprintln(stderr, "  tailbox down [-all] [-json]               Destroy ALL managed sandboxes")
+		fmt.Fprintln(stderr, "\nFlags:")
 		fs.PrintDefaults()
 	}
 
@@ -328,12 +454,14 @@ func runDown(ctx context.Context, args []string, getenv func(string) string, std
 		return err
 	}
 
-	if fs.NArg() != 1 {
-		return errors.New("sandbox name is required (usage: tailbox down <name> [-json])")
+	names := fs.Args()
+	if allFlag && len(names) > 0 {
+		return errors.New("cannot combine -all with specific sandbox names")
 	}
-	targetName := strings.TrimSpace(fs.Arg(0))
-	if err := orchestrator.ValidateSandboxName(targetName); err != nil {
-		return err
+	for _, n := range names {
+		if err := orchestrator.ValidateSandboxName(strings.TrimSpace(n)); err != nil {
+			return err
+		}
 	}
 
 	cfg, err := loadEnvConfig(getenv)
@@ -345,27 +473,142 @@ func runDown(ctx context.Context, args []string, getenv func(string) string, std
 		return err
 	}
 
-	res, err := orch.Down(ctx, targetName)
-	if err != nil {
-		return err
+	errTheme := ui.Detect(stderr, getenv)
+	outTheme := ui.Detect(stdout, getenv)
+
+	downAllMode := allFlag || len(names) == 0
+
+	var tracker *ui.StepTracker
+	var onEvent func(orchestrator.DownEvent)
+	if !asJSON {
+		detail := fmt.Sprintf("%d target(s)", len(names))
+		if downAllMode {
+			detail = "all managed sandboxes"
+		}
+		fmt.Fprintln(stderr, errTheme.RenderHeader("down", detail))
+		tracker = ui.NewStepTracker(stderr, errTheme)
+		onEvent = func(ev orchestrator.DownEvent) {
+			if !ev.Done {
+				tracker.StartStep(ev.Index, ev.Total, fmt.Sprintf("Destroying %q [%d/%d]", ev.Name, ev.Index, ev.Total))
+				return
+			}
+			if ev.Err != nil {
+				tracker.FailStep(fmt.Sprintf("%s: %v", ev.Name, ev.Err))
+				return
+			}
+			mCount := 0
+			dCount := 0
+			if ev.Result != nil {
+				mCount = len(ev.Result.DestroyedMachineIDs)
+				dCount = len(ev.Result.DeletedDeviceIDs)
+			}
+			tracker.CompleteStep(
+				ev.Index,
+				ev.Total,
+				fmt.Sprintf("Destroyed %s  (fly: %d, tailscale: %d)", outTheme.Cyan(ev.Name), mCount, dCount),
+			)
+		}
+	}
+
+	var (
+		results []orchestrator.DownResult
+		downErr error
+	)
+	if downAllMode {
+		results, downErr = orch.DownAll(ctx, onEvent)
+	} else {
+		results, downErr = orch.DownMany(ctx, names, onEvent)
+	}
+	if tracker != nil {
+		tracker.Close()
 	}
 
 	if asJSON {
-		return writeJSON(stdout, res)
+		// Preserve single-object shape when tearing down a single explicit sandbox,
+		// and emit a JSON array for multi-target or clean-all operations.
+		if !downAllMode && len(names) == 1 {
+			if downErr != nil {
+				return downErr
+			}
+			if len(results) == 1 {
+				return writeJSON(stdout, results[0])
+			}
+		}
+		if encErr := writeJSON(stdout, results); encErr != nil {
+			return encErr
+		}
+		return downErr
 	}
 
-	fmt.Fprintf(
-		stdout,
-		"destroyed sandbox %s (fly machines: %d, tailscale devices: %d)\n",
-		res.Name,
-		len(res.DestroyedMachineIDs),
-		len(res.DeletedDeviceIDs),
-	)
+	if downErr != nil {
+		return downErr
+	}
+
+	if len(results) == 0 {
+		fmt.Fprintf(stdout, "  %s %s\n", outTheme.CheckGlyph(), outTheme.Muted("No active sandboxes to clean up."))
+		return nil
+	}
+
+	noun := "sandboxes"
+	if len(results) == 1 {
+		noun = "sandbox"
+	}
+	fmt.Fprintf(stdout, "  %s Cleaned up %d %s.\n", outTheme.InfoGlyph(), len(results), noun)
 	return nil
 }
 
+func IsSameStreamOrBothTTY(a, b io.Writer) bool {
+	return ui.IsTTY(a) && ui.IsTTY(b)
+}
+
+// withDotEnvFallback returns a getenv function that checks process env vars first,
+// falling back to key=value entries parsed from dotEnvPath if present.
+func withDotEnvFallback(baseGetenv func(string) string, dotEnvPath string) func(string) string {
+	dotMap := parseDotEnvFile(dotEnvPath)
+	if len(dotMap) == 0 {
+		return baseGetenv
+	}
+	return func(key string) string {
+		if v := baseGetenv(key); v != "" {
+			return v
+		}
+		return dotMap[key]
+	}
+}
+
+func parseDotEnvFile(path string) map[string]string {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	vals := make(map[string]string)
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+			v = v[1 : len(v)-1]
+		}
+		if k != "" {
+			vals[k] = v
+		}
+	}
+	return vals
+}
+
 // reorderFlagsFirst allows positional arguments such as `tailbox up mybox -region iad -json`
-// and `tailbox down mybox -json` to work naturally with Go's standard library flag.FlagSet.
+// and `tailbox down mybox1 mybox2 -json` to work naturally with Go's standard library flag.FlagSet.
 func reorderFlagsFirst(fs *flag.FlagSet, args []string) []string {
 	type boolFlag interface {
 		IsBoolFlag() bool

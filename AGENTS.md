@@ -7,7 +7,8 @@
 - `AGENTS.md` — Engineering rules, security invariants, and verification commands
 - `LICENSE` — MIT License (Copyright 2026 Max Walker)
 - `README.md` — Architecture diagram, Tailscale ACL/OAuth setup, configuration, CLI usage, and security model
-- `cmd/tailbox/main.go` — CLI entrypoint (`up`, `ls`, `down` via `flag.NewFlagSet`, `signal.NotifyContext`, `text/tabwriter`, `-json`)
+- `cmd/tailbox/main.go`, `cmd/tailbox/ssh.go`, `cmd/tailbox/exec.go`, `cmd/tailbox/completion.go`, `cmd/tailbox/main_test.go` — CLI entrypoint (`up`, `ls`, `ssh`, `exec`, `down`, `completion` via `flag.NewFlagSet`, `signal.NotifyContext`, `-json`, and dynamic shell tab-completion)
+- `internal/ui/ui.go`, `internal/ui/picker.go`, `internal/ui/term_*.go` & `internal/ui/ui_test.go` — Zero-dependency TrueColor terminal palette, ASCII/Unicode logo, animated spinners, progress bars, status badges, aligned cards/tables, and raw cbreak arrow-key selector
 - `internal/tailscale/client.go` & `internal/tailscale/client_test.go` — Tailscale v2 REST API client (OAuth token caching, ephemeral auth keys, device discovery/deletion)
 - `internal/fly/client.go` & `internal/fly/client_test.go` — Fly.io Machines API client (zero-port Firecracker microVM lifecycle)
 - `internal/orchestrator/orchestrator.go` & `internal/orchestrator/orchestrator_test.go` — Sandbox provisioning, readiness polling, listing, rollback, and teardown

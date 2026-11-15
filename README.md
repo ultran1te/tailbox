@@ -124,7 +124,7 @@ go build -o tailbox ./cmd/tailbox
 ### `tailbox up` — Provision a Sandbox
 
 ```sh
-tailbox up [name] [-region iad] [-cpus 1] [-memory 256] [-ttl 30m] [-image <ref>] [-timeout 60s] [-json]
+tailbox up [name] [-ssh] [-u root] [-region iad] [-cpus 1] [-memory 256] [-ttl 30m] [-image <ref>] [-timeout 60s] [-json]
 ```
 
 Examples:
@@ -132,6 +132,9 @@ Examples:
 ```sh
 # Auto-generate a "tbx-<6hex>" name in iad with defaults (1 shared CPU, 256 MiB RAM, 30m TTL):
 ./tailbox up
+
+# Provision and drop immediately into an interactive Tailscale SSH shell:
+./tailbox up -ssh
 
 # Named sandbox with custom sizing and JSON output for programmatic agent use:
 ./tailbox up build-42 -region ord -cpus 2 -memory 1024 -ttl 1h -json
@@ -162,11 +165,66 @@ NAME        STATE    REGION  TAILSCALE IP   DNS NAME                         MAC
 tbx-9f2c1a  started  iad     100.101.42.18  tbx-9f2c1a.tailnet-name.ts.net   148ed69a0b1289
 ```
 
-### `tailbox down` — Destroy a Sandbox
+### `tailbox ssh` — Interactive SSH Selector or Direct Connect
+
+Connect to any ready sandbox over Tailscale SSH with zero `known_hosts` churn:
 
 ```sh
+# Open an interactive arrow-key + Enter menu (↑/↓ or j/k, 1-9 quick-pick, q/Esc cancel):
+./tailbox ssh
+
+# Connect directly by sandbox name (supports <TAB> completion):
+./tailbox ssh tbx-9f2c1a
+
+# Connect as a custom remote user:
+./tailbox ssh -u root tbx-9f2c1a
+```
+
+### `tailbox exec` — Run Commands Inside a Sandbox
+
+Execute non-interactive, interactive (`-t`), JSON-captured (`-json`), or one-shot self-destructing (`-rm`) commands over Tailscale SSH:
+
+```sh
+# Run a command inside an existing sandbox:
+./tailbox exec tbx-9f2c1a -- uname -a
+
+# Interactive shell session:
+./tailbox exec -t tbx-9f2c1a -- bash
+
+# One-shot ephemeral sandbox (provisions -> runs command -> destroys automatically):
+./tailbox exec -rm -- sh -c "git --version && jq --version"
+
+# Capture stdout, stderr, exit_code, and duration_ms as JSON:
+./tailbox exec -json tbx-9f2c1a -- uname -a
+```
+
+### `tailbox down` — Destroy One, Several, or All Sandboxes
+
+```sh
+# Destroy a single sandbox:
 ./tailbox down tbx-9f2c1a
-./tailbox down tbx-9f2c1a -json
+
+# Destroy multiple sandboxes in one sweep:
+./tailbox down tbx-9f2c1a tbx-8ae137 tbx-3524bc
+
+# Destroy ALL active and orphaned tailbox-managed sandboxes:
+./tailbox down
+./tailbox down -all -json
+```
+
+### `tailbox completion` — Dynamic Shell Tab-Completion
+
+Completes subcommands, flags, Fly regions, and **live sandbox names** on `ssh`, `down`, and `exec` (working for both `tailbox` and `./tailbox`):
+
+```sh
+# Bash (add to ~/.bashrc for persistence):
+eval "$(./tailbox completion bash)"
+
+# Zsh (add to ~/.zshrc for persistence):
+eval "$(./tailbox completion zsh)"
+
+# Fish:
+./tailbox completion fish | source
 ```
 
 ---

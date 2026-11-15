@@ -24,11 +24,13 @@ esac
 TS_SOCKET="/var/run/tailscale/tailscaled.sock"
 mkdir -p /var/run/tailscale
 
-# Launch tailscaled with RAM-only state and userspace networking, scrubbing TS_AUTHKEY
-# from its inherited environment so SSH child shells never see TS_AUTHKEY.
+# Launch tailscaled with RAM-only node state (--state=mem:) plus --statedir so
+# Tailscale SSH has a directory to generate ephemeral SSH host keys (#11039),
+# scrubbing TS_AUTHKEY from its inherited environment.
 env -u TS_AUTHKEY tailscaled \
   --tun=userspace-networking \
   --state=mem: \
+  --statedir=/var/lib/tailscale \
   --socket=/var/run/tailscale/tailscaled.sock &
 tailscaled_pid=$!
 

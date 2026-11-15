@@ -547,3 +547,130 @@ func TestListCorrelationAndDownPartialDriftCleanup(t *testing.T) {
 		t.Errorf("unexpected DeletedDeviceIDs: %+v", joinedRes)
 	}
 }
+
+func TestResolveDownManyAndDownAll(t *testing.T) {
+	t.Parallel()
+
+	ts := &fakeTailscale{
+		devicesFn: func(_ context.Context, _ int) ([]tailscale.Device, error) {
+			return []tailscale.Device{
+				{
+					ID:        "dev-alpha",
+					Hostname:  "tbx-alpha",
+					Name:      "tbx-alpha.tailnet.ts.net.",
+					Addresses: []string{"100.88.1.1"},
+					Tags:      []string{"tag:sandbox"},
+				},
+				{
+					ID:        "dev-gamma",
+					Hostname:  "tbx-gamma",
+					Name:      "tbx-gamma.tailnet.ts.net.",
+					Addresses: []string{"100.88.1.3"},
+					Tags:      []string{"tag:sandbox"},
+				},
+				{
+					ID:        "dev-laptop",
+					Hostname:  "personal-laptop",
+					Addresses: []string{"100.88.9.9"},
+					Tags:      nil,
+				},
+			}, nil
+		},
+	}
+
+	fc := &fakeFly{
+		machines: []fly.Machine{
+			{
+				ID:     "m-alpha",
+				Name:   "tbx-alpha",
+				State:  "started",
+				Region: "iad",
+				Config: fly.MachineSummaryConfig{
+					Metadata: map[string]string{
+						fly.MetadataKeyManaged: "true",
+						fly.MetadataKeyName:    "tbx-alpha",
+					},
+				},
+			},
+			{
+				ID:     "m-beta",
+				Name:   "tbx-beta",
+				State:  "created",
+				Region: "ord",
+				Config: fly.MachineSummaryConfig{
+					Metadata: map[string]string{
+						fly.MetadataKeyManaged: "true",
+						fly.MetadataKeyName:    "tbx-beta",
+					},
+				},
+			},
+			{
+				ID:     "m-unmanaged",
+				Name:   "redis",
+				State:  "started",
+				Region: "iad",
+				Config: fly.MachineSummaryConfig{
+					Metadata: map[string]string{"role": "cache"},
+				},
+			},
+		},
+	}
+
+	orch, err := New(ts, fc)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	// Resolve active joined sandbox.
+	sb, err := orch.Resolve(ctx, "tbx-alpha")
+	if err != nil {
+		t.Fatalf("Resolve(tbx-alpha): %v", err)
+	}
+	if sb.TailscaleIP != "100.88.1.1" {
+		t.Errorf("TailscaleIP = %q, want 100.88.1.1", sb.TailscaleIP)
+	}
+
+	// Resolve pending sandbox without IPv4 must fail clearly.
+	if _, err := orch.Resolve(ctx, "tbx-beta"); err == nil {
+		t.Fatal("Resolve(tbx-beta) expected error for pending sandbox without Tailscale IP")
+	}
+
+	// Resolve missing sandbox returns ErrNotFound.
+	if _, err := orch.Resolve(ctx, "tbx-missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Resolve(tbx-missing) = %v, want ErrNotFound", err)
+	}
+
+	// DownMany deduplicates names, reports progress, and still cleans valid targets when one is missing.
+	var events []DownEvent
+	manyRes, err := orch.DownMany(ctx, []string{"tbx-alpha", "tbx-missing", "tbx-alpha"}, func(ev DownEvent) {
+		events = append(events, ev)
+	})
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DownMany expected joined ErrNotFound for tbx-missing, got %v", err)
+	}
+	if len(manyRes) != 1 || manyRes[0].Name != "tbx-alpha" {
+		t.Fatalf("unexpected DownMany results: %+v", manyRes)
+	}
+	if len(events) != 4 {
+		t.Errorf("expected 4 events (start+done for 2 unique names), got %d", len(events))
+	}
+
+	// Reset tracking and test DownAll cleans up tbx-alpha, tbx-beta, and tbx-gamma while ignoring unmanaged/personal.
+	fc.destroyedIDs = nil
+	ts.deletedIDs = nil
+
+	allRes, err := orch.DownAll(ctx, nil)
+	if err != nil {
+		t.Fatalf("DownAll: %v", err)
+	}
+	if len(allRes) != 3 {
+		t.Fatalf("len(allRes) = %d, want 3 (got %+v)", len(allRes), allRes)
+	}
+	if len(fc.destroyedIDs) != 2 {
+		t.Errorf("destroyedIDs = %v, want [m-alpha m-beta]", fc.destroyedIDs)
+	}
+	if len(ts.deletedIDs) != 2 {
+		t.Errorf("deletedIDs = %v, want [dev-alpha dev-gamma]", ts.deletedIDs)
+	}
+}

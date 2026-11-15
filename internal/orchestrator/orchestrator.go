@@ -105,6 +105,24 @@ type DownResult struct {
 	DeletedDeviceIDs    []string `json:"deleted_device_ids"`
 }
 
+// UpStepEvent reports structured provisioning progress across Up's 4 stages.
+type UpStepEvent struct {
+	Step    int
+	Total   int
+	Message string
+	Done    bool
+}
+
+// DownEvent reports per-sandbox teardown progress during DownMany and DownAll.
+type DownEvent struct {
+	Name   string
+	Index  int
+	Total  int
+	Done   bool
+	Result *DownResult
+	Err    error
+}
+
 // UpOptions configures provisioning of a new ephemeral sandbox.
 type UpOptions struct {
 	Name        string
@@ -116,6 +134,7 @@ type UpOptions struct {
 	MemoryMB    int
 	WaitTimeout time.Duration
 	OnStatus    func(msg string)
+	OnStep      func(ev UpStepEvent)
 }
 
 // Option configures an Orchestrator.
@@ -270,13 +289,22 @@ func (o *Orchestrator) Up(ctx context.Context, opts UpOptions) (*Sandbox, error)
 		waitTimeout = o.ReadyTimeout
 	}
 
-	notify := func(msg string) {
-		if opts.OnStatus != nil {
+	const totalSteps = 4
+	notify := func(step int, msg string, done bool) {
+		if !done && opts.OnStatus != nil {
 			opts.OnStatus(msg)
+		}
+		if opts.OnStep != nil {
+			opts.OnStep(UpStepEvent{
+				Step:    step,
+				Total:   totalSteps,
+				Message: msg,
+				Done:    done,
+			})
 		}
 	}
 
-	notify(fmt.Sprintf("checking existing sandboxes for %q...", name))
+	notify(1, fmt.Sprintf("Checking existing sandboxes for %q", name), false)
 	machines, devices, err := o.fetchStateConcurrently(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("checking existing sandboxes: %w", err)
@@ -291,14 +319,16 @@ func (o *Orchestrator) Up(ctx context.Context, opts UpOptions) (*Sandbox, error)
 			return nil, fmt.Errorf("checking existing sandboxes: %q (tailscale device %s): %w", name, d.ID, ErrAlreadyExists)
 		}
 	}
+	notify(1, fmt.Sprintf("Verified %q is available", name), true)
 
-	notify(fmt.Sprintf("minting single-use ephemeral tailscale auth key (%s)...", tag))
+	notify(2, fmt.Sprintf("Minting single-use ephemeral key (%s)", tag), false)
 	authKey, err := o.ts.CreateAuthKey(ctx, tag, DefaultAuthKeyExpiry)
 	if err != nil {
 		return nil, fmt.Errorf("minting tailscale auth key: %w", err)
 	}
+	notify(2, fmt.Sprintf("Minted ephemeral Tailscale key (%s)", tag), true)
 
-	notify(fmt.Sprintf("creating zero-port fly machine %q in %s...", name, region))
+	notify(3, fmt.Sprintf("Booting zero-port Firecracker microVM %q in %s", name, region), false)
 	machine, err := o.fly.CreateMachine(ctx, fly.CreateMachineRequest{
 		Name:       name,
 		Region:     region,
@@ -311,14 +341,17 @@ func (o *Orchestrator) Up(ctx context.Context, opts UpOptions) (*Sandbox, error)
 	if err != nil {
 		return nil, fmt.Errorf("creating sandbox machine %q: %w", name, err)
 	}
+	notify(3, fmt.Sprintf("Booted microVM %s in %s (%d vCPU, %d MiB)", machine.ID, region, cpus, memoryMB), true)
 
-	notify(fmt.Sprintf("waiting for %q to join tailnet (timeout %s)...", name, waitTimeout))
+	notify(4, fmt.Sprintf("Waiting for %q to join tailnet (timeout %s)", name, waitTimeout), false)
 	waitCtx, cancelWait := context.WithTimeout(ctx, waitTimeout)
 	defer cancelWait()
 
 	dev, ipv4, err := o.pollUntilReady(waitCtx, name, tag)
 	if err != nil {
-		notify(fmt.Sprintf("provisioning failed; rolling back fly machine %s...", machine.ID))
+		if opts.OnStatus != nil {
+			opts.OnStatus(fmt.Sprintf("Provisioning failed; rolling back fly machine %s", machine.ID))
+		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), o.cleanupTimeout)
 		defer cancel()
 
@@ -331,6 +364,7 @@ func (o *Orchestrator) Up(ctx context.Context, opts UpOptions) (*Sandbox, error)
 		}
 		return nil, fmt.Errorf("waiting for sandbox %q to join tailnet (rolled back machine %s): %w", name, machine.ID, err)
 	}
+	notify(4, fmt.Sprintf("Joined tailnet at %s", ipv4), true)
 
 	sb := buildSandbox(name, machine, &dev, ipv4)
 	return &sb, nil
@@ -418,6 +452,32 @@ func (o *Orchestrator) List(ctx context.Context) ([]Sandbox, error) {
 	return sandboxes, nil
 }
 
+// Resolve looks up a managed sandbox by name and ensures it has joined the tailnet
+// with a valid 100.x Tailscale IPv4 address ready for SSH execution.
+func (o *Orchestrator) Resolve(ctx context.Context, name string) (*Sandbox, error) {
+	name = strings.TrimSpace(name)
+	if err := ValidateSandboxName(name); err != nil {
+		return nil, err
+	}
+
+	sandboxes, err := o.List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("resolving sandbox %q: %w", name, err)
+	}
+
+	for i := range sandboxes {
+		if sandboxes[i].Name == name {
+			if sandboxes[i].TailscaleIP == "" {
+				return nil, fmt.Errorf("sandbox %q has not joined tailnet yet (state: %s)", name, sandboxes[i].State)
+			}
+			sb := sandboxes[i]
+			return &sb, nil
+		}
+	}
+
+	return nil, fmt.Errorf("sandbox %q not found: %w", name, ErrNotFound)
+}
+
 // Down validates name, looks up matching managed Fly machine(s) and tagged Tailscale device(s),
 // returns ErrNotFound if neither exists, or tears down all matching resources.
 func (o *Orchestrator) Down(ctx context.Context, name string) (*DownResult, error) {
@@ -431,8 +491,122 @@ func (o *Orchestrator) Down(ctx context.Context, name string) (*DownResult, erro
 		return nil, fmt.Errorf("looking up sandbox %q: %w", name, err)
 	}
 
+	return o.teardownName(ctx, name, fly.FilterManaged(machines), devices)
+}
+
+// DownMany validates and deduplicates names upfront, fetches state once concurrently,
+// and tears down each sandbox in order, reporting progress via onEvent if non-nil.
+func (o *Orchestrator) DownMany(ctx context.Context, names []string, onEvent func(DownEvent)) ([]DownResult, error) {
+	unique := make([]string, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if err := ValidateSandboxName(name); err != nil {
+			return nil, err
+		}
+		if !seen[name] {
+			seen[name] = true
+			unique = append(unique, name)
+		}
+	}
+	if len(unique) == 0 {
+		return []DownResult{}, nil
+	}
+
+	machines, devices, err := o.fetchStateConcurrently(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("looking up sandboxes: %w", err)
+	}
+	managed := fly.FilterManaged(machines)
+
+	results := make([]DownResult, 0, len(unique))
+	var errs []error
+	total := len(unique)
+
+	for idx, name := range unique {
+		if onEvent != nil {
+			onEvent(DownEvent{Name: name, Index: idx + 1, Total: total, Done: false})
+		}
+		res, tearErr := o.teardownName(ctx, name, managed, devices)
+		if res != nil {
+			results = append(results, *res)
+		}
+		if tearErr != nil {
+			errs = append(errs, tearErr)
+		}
+		if onEvent != nil {
+			onEvent(DownEvent{Name: name, Index: idx + 1, Total: total, Done: true, Result: res, Err: tearErr})
+		}
+	}
+
+	return results, errors.Join(errs...)
+}
+
+// DownAll discovers every active and orphaned tailbox-managed sandbox across Fly.io
+// and Tailscale and tears them all down cleanly. Returns an empty slice when none exist.
+func (o *Orchestrator) DownAll(ctx context.Context, onEvent func(DownEvent)) ([]DownResult, error) {
+	machines, devices, err := o.fetchStateConcurrently(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("discovering sandboxes for cleanup: %w", err)
+	}
+	managed := fly.FilterManaged(machines)
+
+	seen := make(map[string]bool)
+	var names []string
+	for _, m := range managed {
+		sbName := m.SandboxName()
+		if sbName != "" && ValidateSandboxName(sbName) == nil && !seen[sbName] {
+			seen[sbName] = true
+			names = append(names, sbName)
+		}
+	}
+	for _, d := range devices {
+		if !hasTag(d.Tags, o.defaultTag) {
+			continue
+		}
+		sbName := strings.ToLower(strings.TrimSpace(d.Hostname))
+		if sbName != "" && ValidateSandboxName(sbName) == nil && !seen[sbName] {
+			seen[sbName] = true
+			names = append(names, sbName)
+		}
+	}
+
+	slices.Sort(names)
+	if len(names) == 0 {
+		return []DownResult{}, nil
+	}
+
+	results := make([]DownResult, 0, len(names))
+	var errs []error
+	total := len(names)
+
+	for idx, name := range names {
+		if onEvent != nil {
+			onEvent(DownEvent{Name: name, Index: idx + 1, Total: total, Done: false})
+		}
+		res, tearErr := o.teardownName(ctx, name, managed, devices)
+		if res != nil {
+			results = append(results, *res)
+		}
+		if tearErr != nil {
+			errs = append(errs, tearErr)
+		}
+		if onEvent != nil {
+			onEvent(DownEvent{Name: name, Index: idx + 1, Total: total, Done: true, Result: res, Err: tearErr})
+		}
+	}
+
+	return results, errors.Join(errs...)
+}
+
+func (o *Orchestrator) teardownName(
+	ctx context.Context,
+	name string,
+	managed []fly.Machine,
+	devices []tailscale.Device,
+) (*DownResult, error) {
 	var targetMachines []fly.Machine
-	for _, m := range fly.FilterManaged(machines) {
+	for _, m := range managed {
 		if m.SandboxName() == name || m.Name == name {
 			targetMachines = append(targetMachines, m)
 		}
